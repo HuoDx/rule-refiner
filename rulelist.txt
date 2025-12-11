@@ -1,0 +1,8 @@
+The assistant's responses should ensure clarity and detail in generated content.
+The assistant's responses should prioritize overall aesthetic quality, including lighting, color, and texture.
+The assistant's responses should present a coherent and easily understandable concept or scene.
+The assistant's generated images should have a coherent composition where elements are naturally positioned and interact to form a unified visual narrative.
+The assistant's responses should exhibit high overall quality, appearing polished and artistically rendered.
+The assistant's responses should ensure the main subject is clearly focused and not diminished by background elements.
+The assistant's generated images should have a coherent composition and a cohesive theme.
+The assistant's responses should aim for realism and photorealism, including accurate lighting, texture, and anatomical correctness.
