@@ -36,7 +36,7 @@ class Gemini(LLM):
                     config=types.GenerateContentConfig(
                         thinking_config=types.ThinkingConfig(
                             include_thoughts=True,
-                            thinking_budget=1024,
+                            thinking_budget=0,
                         ),
                         max_output_tokens=self.max_tokens,
                         temperature=self.temperature,

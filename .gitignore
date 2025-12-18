@@ -218,3 +218,9 @@ __marimo__/
 # images and t2i
 images
 t2i
+
+# pickle dumps
+*.pkl
+
+#data output
+autorule_output/**

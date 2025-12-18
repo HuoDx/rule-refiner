@@ -4,14 +4,24 @@ import os
 import numpy as np
 from dotenv import load_dotenv
 from google.genai import types
+import pickle
 from sklearn.linear_model import LogisticRegression
 from typing import List, Tuple, Any
 import rule_feeder
+import time
 import sys
 
 load_dotenv()
 
 import llmapi
+from concurrent.futures import ThreadPoolExecutor
+
+pool = ThreadPoolExecutor(max_workers=64)
+
+def compute_vec(img, rules):
+    global pool
+    return np.array(list(pool.map(lambda r: llm_check_rule(img, r), rules)))
+    
 client = llmapi.Gemini(
     api_key=os.getenv("GEMINI_API_KEY"),
     model_name="gemini-2.5-flash-lite",
@@ -32,13 +42,17 @@ def llm_check_rule(image_data: Any, rule_text: str) -> int:
         f"Rule: {rule_text}",
     ]
 
-    response, cot = client.generate(prompt)
-    print('[llm]', f'\n----res----\n{response}\n--------\n', f'\n----CoT----\n{cot}\n--------\n', file=sys.stderr)
-    return 1 if "yes" in response else 0
+    response, _ = client.generate(prompt)
+    print('[llm]', response , file=sys.stderr)
+    return 1 if "YES" in response.upper() else 0
 
 # ==========================================
 # MAIN PIPELINE CLASS
 # ==========================================
+def save_obj(obj):
+    with open('xy_data.pkl', 'wb') as fw:
+        pickle.dump(obj, fw)
+    
 class RuleRefiner:
     def __init__(self, c_param: float = 1.0):
         """
@@ -47,10 +61,10 @@ class RuleRefiner:
                      Smaller values specify stronger regularization (more sparsity).
         """
         self.model = LogisticRegression(
-            penalty='l1', 
-            solver='liblinear', 
-            C=c_param, 
-            fit_intercept=False, # Important: Pairwise diff models usually shouldn't have bias
+            # penalty='l1', 
+            # solver='liblinear', 
+            # C=c_param, 
+            fit_intercept=True, # Important: Pairwise diff models usually shouldn't have bias
             random_state=42
         )
         self.rules = []
@@ -73,26 +87,61 @@ class RuleRefiner:
         y = []
         
         print(f"Extracting features for {len(image_pairs)} pairs using {len(rules)} rules...")
-        
+        remaining = len(image_pairs) 
+        eta = -1; eta_count = 0
         for img_a, img_b, label in image_pairs:
+            st = time.perf_counter()
             # 1. Generate discrete scalars (0 or 1) for each rule
             # In a real scenario, you might want to batch this or parallelize it.
-            vec_a = np.array([llm_check_rule(img_a, r) for r in rules])
-            vec_b = np.array([llm_check_rule(img_b, r) for r in rules])
+            # vec_a = compute_vec(img_a, rules)
+            # #np.array([llm_check_rule(img_a, r) for r in rules])
+            # vec_b = compute_vec(img_b, rules)
+            # #np.array([llm_check_rule(img_b, r) for r in rules])
+            
+            fut_a = pool.submit(compute_vec, img_a, rules)
+            fut_b = pool.submit(compute_vec, img_b, rules)
+            vec_a = fut_a.result()
+            vec_b = fut_b.result()
+            
             print('[RR]', vec_a, vec_b, label)
             # 2. Calculate the difference vector (Discrete Scalar for Regression)
             # Resulting elements are -1, 0, or 1
             diff_vector = vec_a - vec_b
-            
+            save_obj((vec_a, vec_b, diff_vector, label))
             X.append(diff_vector)
             y.append(label)
-            
+            et = time.perf_counter()
+            duration = (et-st)
+            eta_count += 1
+            current_round = (duration * remaining / 60) 
+            if eta_count > 1:
+                eta = current_round * (1/eta_count) + eta * ((eta_count-1)/eta_count)
+            else:
+                eta = current_round
+            print(f'processing time {duration:.3f}s/pair, ETA: {eta:.3f}min')
+            remaining -= 1
         return np.array(X), np.array(y)
 
     def select_top_n_rules(self, image_pairs: List[Tuple], rules: List[str], N: int):
         """
         Pipeline to train model and select top N rules.
         """
+        
+        # X = np.array([
+        #     [ 1, 0, 0, 0, 0, 0, 0, 0],
+        #     [ 0, 0, 1, 1, 0, 0, 0, 0],
+        #     [ 1, 1, 0, 0, 1, 1, 0, 0],
+        #     [ 0, 1, 0, 0, 0, 1, 0, 0],
+        #     [-1, 0, 0, 0, 0, 0, 0,-1],
+        #     [ 0, 0, 0, 0, 0, 0, 0, 0],
+        #     [-1, 0, 0,-1, 0,-1,-1, 0],
+        #     [ 0, 1, 0, 0, 0, 0, 0, 0],
+        #     [ 1, 0, 0, 0, 0, 0, 0, 0],
+        #     [ 0, 0, 0,-1, 0, 0, 0,-1],
+        # ], dtype=int)
+
+        # y = np.array([0, 0, 1, 1, 1, 0, 0, 0, 1, 1], dtype=int)
+
         # Step 1: Feature Extraction
         X, y = self.feature_extraction(image_pairs, rules)
         
@@ -112,7 +161,8 @@ class RuleRefiner:
         # Step 4: Sort by Absolute Weight magnitude (Importance)
         # We want the rules that contribute most to the decision (either pos or neg)
         rule_importance.sort(key=lambda x: abs(x[1]), reverse=True)
-        
+        from pprint import pprint
+        pprint(rule_importance)
         # Extract Top N
         top_n_results = rule_importance[:N]
         
@@ -132,15 +182,16 @@ if __name__ == "__main__":
     # 2. Dataset (1000 pairs as discussed)
     # Format: (Image_Object_A, Image_Object_B, 1 if A wins else 0)
     # Mock data generation for demonstration
-    from t2i_loader import t2i_data
+    # from t2i_loader import t2i_data
+    from hpdv3_loader import t2i_data
     
     # 3. Pipeline Execution
-    refiner = RuleRefiner(c_param=0.5) # Tuning C affects L1 sparsity
+    refiner = RuleRefiner(c_param=1) # Tuning C affects L1 sparsity
     
     # Let N be an argument (e.g., Top 3 rules)
     target_N = 3
     
-    top_rules = refiner.select_top_n_rules(t2i_data[:10], generated_rules, N=target_N)
+    top_rules = refiner.select_top_n_rules(t2i_data, generated_rules, N=target_N)
     
     print(f"\n--- Top {target_N} Rules Selected ---")
     for rank, (rule, weight) in enumerate(top_rules, 1):
