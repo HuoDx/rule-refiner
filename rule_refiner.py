@@ -1,12 +1,13 @@
 # CODE ADOPTED FROM JOHNSON KAO
 
 import os
+import hashlib
 import numpy as np
 from dotenv import load_dotenv
 from google.genai import types
 import pickle
 from sklearn.linear_model import LogisticRegression
-from typing import List, Tuple, Any
+from typing import List, Tuple, Any, Optional
 import rule_feeder
 import time
 import sys
@@ -17,10 +18,23 @@ import llmapi
 from concurrent.futures import ThreadPoolExecutor
 
 pool = ThreadPoolExecutor(max_workers=64)
+rule_result_cache = {}
+
+def _hash_image(img: bytes) -> str:
+    return hashlib.md5(img).hexdigest()
 
 def compute_vec(img, rules):
     global pool
-    return np.array(list(pool.map(lambda r: llm_check_rule(img, r), rules)))
+    key = _hash_image(img)
+    def eval_rule(r):
+        global rule_result_cache
+        cached = rule_result_cache.get((r, key))
+        if cached is not None:
+            return cached
+        res = llm_check_rule(img, r)
+        rule_result_cache[(r, key)] = res
+        return res
+    return np.array(list(pool.map(eval_rule, rules)))
     
 client = llmapi.Gemini(
     api_key=os.getenv("GEMINI_API_KEY"),
@@ -43,7 +57,7 @@ def llm_check_rule(image_data: Any, rule_text: str) -> int:
     ]
 
     response, _ = client.generate(prompt)
-    print('[llm]', response , file=sys.stderr)
+    # print('[llm]', response , file=sys.stderr)
     return 1 if "YES" in response.upper() else 0
 
 # ==========================================
@@ -69,6 +83,23 @@ class RuleRefiner:
         )
         self.rules = []
         self.weights = []
+        self.rule_cache = []
+
+    def _pull_rules(self, count: int, feeder):
+        """
+        Take count rules from cache, topping up from feeder only when needed.
+        """
+        if count <= 0:
+            return []
+        while len(self.rule_cache) < count:
+            provided = feeder()
+            if not provided:  # note: feeder expected to raise when empty
+                break
+            print(f'pulled {(len(provided))} rules from feeder.')
+            self.rule_cache.extend(provided)
+        picked = self.rule_cache[:count]
+        self.rule_cache = self.rule_cache[count:]
+        return picked
 
     def feature_extraction(self, image_pairs: List[Tuple], rules: List[str]):
         """
@@ -172,17 +203,40 @@ class RuleRefiner:
         
         return top_n_results
 
+    def refine_continuously(
+        self,
+        image_pairs: List[Tuple],
+        N: int,
+        rounds: int = 3,
+        feeder=rule_feeder.feed,
+        seed_rules: Optional[List[str]] = None,
+        new_rules_per_round: Optional[int] = None,
+    ):
+        """
+        Keep refining by carrying top-N forward and refreshing candidates with feeder rules.
+        """
+        batch = new_rules_per_round or N
+        if seed_rules:
+            self.rule_cache.extend(seed_rules)
+        top_rules = []
+        for ridx in range(rounds):
+            keep_rules = [r for r, _ in top_rules]
+            needed = len(self.rule_cache) if not keep_rules else batch
+            candidates = keep_rules + self._pull_rules(needed, feeder)
+            if not candidates:
+                break  # nothing left to evaluate
+            top_rules = self.select_top_n_rules(image_pairs, candidates, N)
+            print(f"[Round {ridx+1}] kept {len(top_rules)} rules")
+            for rule, w in top_rules:
+                print(f' -[{w:.2f}]', rule)
+        return top_rules
+
 # ==========================================
 # EXAMPLE USAGE
 # ==========================================
 if __name__ == "__main__":
-    # 1. Inputs from Autorule (Example)
-    generated_rules = rule_feeder.feed()
-    
-    # 2. Dataset (1000 pairs as discussed)
+    # 1. Dataset (1000 pairs as discussed)
     # Format: (Image_Object_A, Image_Object_B, 1 if A wins else 0)
-    # Mock data generation for demonstration
-    # from t2i_loader import t2i_data
     from hpdv3_loader import t2i_data
     
     # 3. Pipeline Execution
@@ -190,9 +244,17 @@ if __name__ == "__main__":
     
     # Let N be an argument (e.g., Top 3 rules)
     target_N = 3
+    rounds = 10
+    seed_rules = rule_feeder.feed()
+
+    top_rules = refiner.refine_continuously(
+        t2i_data,
+        N=target_N,
+        rounds=rounds,
+        seed_rules=seed_rules,
+        new_rules_per_round=3
+    )
     
-    top_rules = refiner.select_top_n_rules(t2i_data, generated_rules, N=target_N)
-    
-    print(f"\n--- Top {target_N} Rules Selected ---")
+    print(f"\n--- Top {target_N} Rules After {rounds} Rounds ---")
     for rank, (rule, weight) in enumerate(top_rules, 1):
         print(f"#{rank}: Weight {weight:.4f} | Rule: '{rule}'")

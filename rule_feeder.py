@@ -11,6 +11,7 @@ def feed():
     this function is not thread safe
     '''
     global buffered
+    print('feeder waiting for data...', flush=True)
     with open(provider_path, 'r', encoding='utf-8') as fr:
         data = fr.read()
         if len(data) == 0:
